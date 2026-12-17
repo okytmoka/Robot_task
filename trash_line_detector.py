@@ -12,10 +12,15 @@
 
   # Webカメラでリアルタイム判定（Raspberry Pi / PC 共通）
   python trash_line_detector.py --camera 0
+    - 起動後、リングがよく見えたときに一度だけ自動で位置を登録し、以後は固定
+      （ring_calib.json があれば、その位置を最初から使う）
+    - c キー: 今の画面（空のゴミ箱）でリングを登録し直す / q キー: 終了
 
-  # 空のゴミ箱でリング位置を登録（カメラ固定時はこちらが安定）
+  # 画像からリング位置を登録する場合
   python trash_line_detector.py --calib IMG_4808.jpg
-  python trash_line_detector.py --camera 0 --calib-camera   # カメラで登録（cキー）
+
+  # 警告音のテスト（Raspberry Pi で音が出るか確認）
+  python trash_line_detector.py --test-sound
 """
 import argparse
 import json
@@ -40,8 +45,9 @@ WARN_OCCLUDED = 0.80             # 遮蔽率がこれ以上で「警告」（赤
 OCCLUDED_THRESHOLD = 0.25        # 遮蔽率がこれ以上で「注意」（黄色い表示のみ・音なし）
 MAX_GAP_DEG = 30                 # 連続してこの角度以上隠れていても「注意」
 CONSEC_FRAMES = 5                # カメラ時: 連続この回数越えたら警告（誤報防止）
-AUTO_CALIB_EVERY = 15            # カメラ時: 何フレームごとにリング位置の自動登録を試すか
 CALIB_FILE = "ring_calib.json"
+BEEP_FREQ = 2000                 # 警告音の高さ（Hz）
+SOUND_DEVICE = None              # Raspberry Pi の音の出力先。例: "plughw:0,0"（aplay -l で番号を確認）
 
 
 # ===================== 画像の読み書き =====================
@@ -252,31 +258,67 @@ def draw(res, blink=True):
     return img
 
 
+def make_beep_wav():
+    """警告音（ピピピッ）の wav ファイルを作り、そのパスを返す"""
+    import tempfile
+    import wave
+    path = os.path.join(tempfile.gettempdir(), "trash_beep.wav")
+    if not os.path.exists(path):
+        sr = 44100
+        t = np.arange(int(sr * 0.2)) / sr
+        tone = (np.sin(2 * np.pi * BEEP_FREQ * t) * 20000).astype(np.int16)
+        gap = np.zeros(int(sr * 0.1), np.int16)
+        data = np.concatenate([tone, gap] * 3)
+        data = np.column_stack([data, data])        # ステレオ（HDMI 出力はステレオのみの機器が多い）
+        with wave.open(path, "w") as f:
+            f.setnchannels(2); f.setsampwidth(2); f.setframerate(sr)
+            f.writeframes(data.tobytes())
+    return path
+
+
+def play_beep():
+    """警告音を1回鳴らす。鳴らせたら None、失敗したら理由の文字列を返す"""
+    if sys.platform.startswith("win"):
+        import winsound
+        for _ in range(3):
+            winsound.Beep(BEEP_FREQ, 200)
+            time.sleep(0.1)
+        return None
+
+    # Raspberry Pi / Jetson（Linux）: 使える再生コマンドを順に試す
+    import shutil
+    import subprocess
+    path = make_beep_wav()
+    players = []
+    if SOUND_DEVICE:                                  # 出力先を指定した場合
+        players.append(["aplay", "-q", "-D", SOUND_DEVICE, path])
+    players += [["aplay", "-q", path],               # ALSA（標準）
+                ["pw-play", path],                   # PipeWire（最近の Raspberry Pi OS）
+                ["paplay", path]]                    # PulseAudio
+    errors = []
+    for cmd in players:
+        if shutil.which(cmd[0]) is None:
+            errors.append(f"{cmd[0]}: コマンドがありません")
+            continue
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode == 0:
+            return None
+        errors.append(f"{' '.join(cmd[:-1])}: {r.stderr.strip() or '失敗'}")
+    return "\n".join(errors)
+
+
 class Beeper:
     """別スレッドで警告音を鳴らす（メインの画像処理を止めない）"""
     def __init__(self):
         self.busy = False
+        self.reported = False
 
     def _play(self):
         try:
-            if sys.platform.startswith("win"):
-                import winsound
-                for _ in range(3):
-                    winsound.Beep(2000, 200)
-                    time.sleep(0.1)
-            else:  # Raspberry Pi / Jetson: wav を作って aplay で再生
-                path = "/tmp/beep.wav"
-                if not os.path.exists(path):
-                    import wave
-                    sr = 22050
-                    t = np.arange(int(sr * 0.2)) / sr
-                    tone = (np.sin(2 * np.pi * 2000 * t) * 20000).astype(np.int16)
-                    gap = np.zeros(int(sr * 0.1), np.int16)
-                    data = np.concatenate([tone, gap] * 3)
-                    with wave.open(path, "w") as f:
-                        f.setnchannels(1); f.setsampwidth(2); f.setframerate(sr)
-                        f.writeframes(data.tobytes())
-                os.system(f"aplay -q {path}")
+            err = play_beep()
+            if err and not self.reported:            # 失敗の理由は1回だけ表示
+                print("警告音を鳴らせませんでした:\n" + err)
+                self.reported = True
         finally:
             self.busy = False
 
@@ -309,15 +351,6 @@ def make_ref(bgr):
 def save_ref(data):
     with open(CALIB_FILE, "w") as f:
         json.dump(data, f, indent=1)
-
-
-def ring_moved(a, b, tol=5):
-    """2つの登録リングの位置・大きさが tol ピクセル以上違うか"""
-    if a is None or b is None:
-        return True
-    ra, rb = a["ring"], b["ring"]
-    d = np.abs(np.array(ra["center"] + ra["axes"]) - np.array(rb["center"] + rb["axes"]))
-    return bool(d.max() > tol)
 
 
 def load_ref(use):
@@ -362,28 +395,26 @@ def run_camera(cam_id, ref, calib_mode):
         print("カメラが開けません"); return
     beeper = Beeper()
     count = 0
-    frame_no = 0
-    print("q: 終了   c: 今の画面（空のゴミ箱）でリングを登録")
-    print("リングがよく見えているときは、自動で位置を登録し直します")
+    print("q: 終了   c: 今の画面（空のゴミ箱）でリングを登録し直す")
+    if ref is not None:
+        print(f"{CALIB_FILE} のリング位置を使います（固定）")
+    else:
+        print("リングがよく見えたときに、一度だけ自動で位置を登録します")
     while True:
         ok, frame = cap.read()
         if not ok:
             break
-        frame_no += 1
 
-        # 自動登録: ときどき（または未登録なら毎回）その画面からリングを探し直し、
-        # リングがほぼ全部見えていれば、その位置を新しい基準にする。
-        # → c キーを押さなくても、ゴミ箱やカメラが少し動いても位置が合い直す
-        if ref is None or frame_no % AUTO_CALIB_EVERY == 0:
+        # 自動登録は「まだ登録されていないとき」の一度だけ。
+        # 登録した後はリングを固定し、c キーを押したときだけ登録し直す。
+        if ref is None:
             fresh = judge(frame, None)
             if (fresh["ring"] is not None and fresh["occluded"] <= 0.05
                     and fresh["gap"] <= 10):
-                new_ref = make_ref(frame)
-                if new_ref is not None and ring_moved(ref, new_ref):
-                    save_ref(new_ref)
-                    print("リングの位置を自動で登録しました")
-                if new_ref is not None:
-                    ref = new_ref
+                ref = make_ref(frame)
+                if ref is not None:
+                    save_ref(ref)
+                    print("リングの位置を自動で登録しました（以後は固定）")
 
         res = judge(frame, ref)
         if ref is None:
@@ -397,8 +428,11 @@ def run_camera(cam_id, ref, calib_mode):
         key = cv2.waitKey(1) & 0xFF
         if key == ord("q"):
             break
-        if key == ord("c") and calib_mode:
-            ref = calibrate(frame)
+        if key == ord("c"):
+            try:
+                ref = calibrate(frame)
+            except RuntimeError as e:
+                print(e)
     cap.release()
     cv2.destroyAllWindows()
 
@@ -408,11 +442,19 @@ def main():
     ap.add_argument("--image", nargs="+", help="判定する画像")
     ap.add_argument("--camera", type=int, help="カメラ番号（通常 0）")
     ap.add_argument("--calib", help="空のゴミ箱の画像でリングを登録")
-    ap.add_argument("--calib-camera", action="store_true", help="カメラ画面で c キー登録を有効化")
+    ap.add_argument("--calib-camera", action="store_true",
+                    help="（互換用・付けなくてよい）c キーはいつでも使えます")
     ap.add_argument("--use-calib", action="store_true", help=f"{CALIB_FILE} の登録リングを使う")
     ap.add_argument("--no-show", action="store_true", help="画像モードでウィンドウを出さない")
+    ap.add_argument("--test-sound", action="store_true", help="警告音を1回鳴らしてテストする")
     a = ap.parse_args()
 
+    if a.test_sound:
+        print("警告音を鳴らします...")
+        err = play_beep()
+        print("鳴らしました（聞こえなければ音の出力先を確認）" if err is None
+              else "鳴らせませんでした:\n" + err)
+        return
     if a.calib:
         calibrate(imread(a.calib))
     ref = load_ref(a.use_calib or a.camera is not None)
