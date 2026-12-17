@@ -1,0 +1,428 @@
+"""
+ゴミ箱の「緑の線」を越えたゴミを検出して警告するプログラム
+
+考え方:
+  カメラはゴミ箱を真上から撮る。ゴミが緑テープの高さを越えると、
+  上から見たときに緑のリングがゴミで「隠れる」。
+  → 緑リングのうち何%が見えなくなったか（遮蔽率）で判定する。
+
+使い方:
+  # 画像で判定（結果画像は out/ に保存）
+  python trash_line_detector.py --image IMG_4808.jpg IMG_4810.jpg IMG_4811.jpg
+
+  # Webカメラでリアルタイム判定（Raspberry Pi / PC 共通）
+  python trash_line_detector.py --camera 0
+
+  # 空のゴミ箱でリング位置を登録（カメラ固定時はこちらが安定）
+  python trash_line_detector.py --calib IMG_4808.jpg
+  python trash_line_detector.py --camera 0 --calib-camera   # カメラで登録（cキー）
+"""
+import argparse
+import json
+import math
+import os
+import sys
+import threading
+import time
+
+import cv2
+import numpy as np
+
+# ===================== パラメータ =====================
+PROC_WIDTH = 640                 # 処理用に縮小する幅（Raspberry Pi でも軽い）
+GREEN_LOW = (35, 50, 20)         # HSV 下限（影の暗い緑・ゴミ袋越しの薄い緑も拾う）
+GREEN_HIGH = (90, 255, 255)      # HSV 上限
+LOOSE_LOW = (30, 30, 30)         # 見え方チェック用のゆるい下限（薄い・黄緑っぽい緑も拾う）
+N_BINS = 36                      # リングを何分割して見え方を調べるか（10°ずつ）
+BAND = 0.12                      # リングの前後何割を調べるか
+BIN_VISIBLE = 0.08               # 区間内の緑画素率がこれ以上なら「見えている」
+WARN_OCCLUDED = 0.80             # 遮蔽率がこれ以上で「警告」（赤い画面＋警告音）
+OCCLUDED_THRESHOLD = 0.25        # 遮蔽率がこれ以上で「注意」（黄色い表示のみ・音なし）
+MAX_GAP_DEG = 30                 # 連続してこの角度以上隠れていても「注意」
+CONSEC_FRAMES = 5                # カメラ時: 連続この回数越えたら警告（誤報防止）
+AUTO_CALIB_EVERY = 15            # カメラ時: 何フレームごとにリング位置の自動登録を試すか
+CALIB_FILE = "ring_calib.json"
+
+
+# ===================== 画像の読み書き =====================
+# cv2.imread / imwrite は Windows で日本語を含むパスを扱えないため、この2つを使う
+def imread(path):
+    data = np.fromfile(path, np.uint8)
+    return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+
+
+def imwrite(path, img):
+    ok, buf = cv2.imencode(os.path.splitext(path)[1] or ".jpg", img)
+    if ok:
+        buf.tofile(path)
+    return ok
+
+
+# ===================== 検出処理 =====================
+def resize(img, width=PROC_WIDTH):
+    h, w = img.shape[:2]
+    s = width / w
+    return cv2.resize(img, (width, int(h * s))), s
+
+
+def green_mask(bgr):
+    bgr = cv2.medianBlur(bgr, 5)     # Webカメラのざらざらしたノイズを消す
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    m = cv2.inRange(hsv, GREEN_LOW, GREEN_HIGH)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, k)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k)
+    return m
+
+
+def visible_mask(bgr, strict):
+    """リングが「見えているか」を調べる用のマスク。
+    位置探し用(strict)に加えて、ゴミ袋越し・オレンジの上などで薄く黄緑っぽく
+    写ったテープも拾う。リングの帯の中しか見ないので、ゆるくしても誤検出しにくい"""
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    return cv2.bitwise_or(strict, cv2.inRange(hsv, LOOSE_LOW, GREEN_HIGH))
+
+
+def ellipse_dists(pts, ellipse):
+    """各点が楕円からどれだけ離れているか（1.0 = ちょうど楕円上）"""
+    (ex, ey), (ma, mi), ang = ellipse
+    t = np.radians(ang)
+    p = pts.astype(np.float64) - (ex, ey)
+    u = p[:, 0] * np.cos(t) + p[:, 1] * np.sin(t)
+    v = -p[:, 0] * np.sin(t) + p[:, 1] * np.cos(t)
+    return np.sqrt((u / (ma / 2)) ** 2 + (v / (mi / 2)) ** 2)
+
+
+def ring_score(pts, e, tol, keep):
+    """楕円が「一周にわたって、まんべんなく緑で埋まっているか」の点数（最大 36）
+    点の数だけで比べると大きな楕円ほどノイズを拾って有利になるので、
+    36区間それぞれの緑の密度（上限1）を足し合わせる"""
+    (ex, ey), (ma, mi), _ = e
+    inl = pts[np.abs(ellipse_dists(pts, e) - 1) < tol]
+    th = np.arctan2(inl[:, 1] - ey, inl[:, 0] - ex)
+    cnt = np.bincount(((th + np.pi) / (2 * np.pi) * 36).astype(int) % 36, minlength=36)
+    r = (ma + mi) / 4                               # 平均半径
+    band_area = (2 * np.pi * r / 36) * (2 * r * tol)  # 1区間の帯の面積
+    return float(np.minimum(cnt / keep / band_area, 1).sum())
+
+
+def find_ring(mask, iters=400, tol=0.08):
+    """緑画素にリングの楕円を当てはめる（RANSAC）。見つからなければ None
+
+    緑画素からランダムに数点選んで楕円を作り、ring_score が一番高いものを選ぶ。
+    ゴミ箱の壁に映った緑やノイズがあっても、本物のリングに当てはまりやすい。"""
+    h, w = mask.shape
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 300:
+        return None
+    pts = np.column_stack([xs, ys])
+    rng = np.random.default_rng(0)                 # 毎回同じ結果になるよう固定
+    n = len(pts)
+    if n > 4000:                                   # 速度のため間引く
+        pts = pts[rng.choice(n, 4000, replace=False)]
+    keep = len(pts) / n                            # 間引いた割合
+
+    best, best_score = None, 0
+    for _ in range(iters):
+        sample = pts[rng.choice(len(pts), 6, replace=False)].astype(np.float32)
+        try:
+            e = cv2.fitEllipse(sample)
+        except cv2.error:
+            continue
+        (ex, ey), (ma, mi), _ = e
+        a, b = max(ma, mi), min(ma, mi)
+        # ほぼ真上から見たリングだけ: 横長すぎない・小さすぎない・大きすぎない
+        if not (b / max(a, 1e-6) > 0.6 and 0.15 * w < a < 1.3 * max(w, h)):
+            continue
+        if not (0 <= ex < w and 0 <= ey < h):
+            continue
+        score = ring_score(pts, e, tol, keep)
+        if score > best_score:
+            best, best_score = e, score
+    if best is None:
+        return None
+
+    # 仕上げ: 選んだ楕円の近くの緑画素だけで当てはめ直す（2回）
+    for band in (0.12, 0.08):
+        near = pts[np.abs(ellipse_dists(pts, best) - 1) < band]
+        if len(near) < 50:
+            break
+        best = cv2.fitEllipse(near.astype(np.float32))
+    (ex, ey), (ma, mi), ang = best
+    return {"center": [ex, ey], "axes": [ma, mi], "angle": ang}
+
+
+def ring_bins(mask, ring):
+    """リングを N_BINS 個の区間に分け、各区間の緑画素率を返す"""
+    h, w = mask.shape
+    (cx, cy), (ma, mi), ang = ring["center"], ring["axes"], ring["angle"]
+    band = np.zeros((h, w), np.uint8)
+    outer = ((cx, cy), (ma * (1 + BAND), mi * (1 + BAND)), ang)
+    inner = ((cx, cy), (ma * (1 - BAND), mi * (1 - BAND)), ang)
+    cv2.ellipse(band, outer, 255, -1)
+    cv2.ellipse(band, inner, 0, -1)
+
+    ys, xs = np.nonzero(band)
+    theta = (np.degrees(np.arctan2(ys - cy, xs - cx)) + 360) % 360
+    idx = (theta / (360 / N_BINS)).astype(int) % N_BINS
+    is_green = mask[ys, xs] > 0
+    total = np.bincount(idx, minlength=N_BINS).astype(float)
+    green = np.bincount(idx, weights=is_green, minlength=N_BINS)
+    return green / np.maximum(total, 1)
+
+
+def judge(bgr, ref=None):
+    """1枚のフレームを判定する。画像でもカメラでも同じ関数を使う"""
+    small, scale = resize(bgr)
+    mask = green_mask(small)                 # リングの位置探し用（厳しめ）
+    vmask = visible_mask(small, mask)        # 見えているかの確認用（ゆるめ）
+
+    if ref is not None:                      # 登録済みリングを使う（カメラ固定時）
+        ring = ref["ring"]
+        ratio = ring_bins(vmask, ring)
+        base = np.array(ref["bins"])
+        visible = ratio >= np.maximum(base * 0.4, 0.05)
+        valid = base >= BIN_VISIBLE          # もともと見えていた区間だけ評価
+    else:                                    # 毎回その画像からリングを探す
+        ring = find_ring(mask)
+        if ring is None:
+            return {"over": True, "caution": True, "occluded": 1.0, "gap": 360, "ring": None,
+                    "small": small, "mask": mask, "visible": None,
+                    "msg": "green line not found"}
+        ratio = ring_bins(vmask, ring)
+        visible = ratio >= BIN_VISIBLE
+        valid = np.ones(N_BINS, bool)
+
+    # 判定1: リング全体のうち隠れている割合
+    occluded = 1.0 - visible[valid].sum() / max(valid.sum(), 1)
+    # 判定2: 連続して隠れている一番長い区間（ゴミが一部にだけかかった場合に効く）
+    gap = longest_gap(visible | ~valid) * 360 / N_BINS
+    over = occluded >= WARN_OCCLUDED                                   # 警告（音あり）
+    caution = over or occluded >= OCCLUDED_THRESHOLD or gap >= MAX_GAP_DEG  # 注意（線にかかり始め）
+    return {"over": over, "caution": caution, "occluded": float(occluded), "gap": gap,
+            "ring": ring, "small": small, "mask": mask, "visible": visible,
+            "valid": valid, "msg": ""}
+
+
+def longest_gap(visible):
+    """リング上で連続して見えない区間の最大長（区間数）。リングは一周つながっている"""
+    if not visible.any():
+        return len(visible)
+    hidden = np.roll(~visible, -int(np.argmax(visible)))  # 見える区間から数え始める
+    best = cur = 0
+    for h in hidden:
+        cur = cur + 1 if h else 0
+        best = max(best, cur)
+    return best
+
+
+# ===================== 表示・警告 =====================
+def draw(res, blink=True):
+    img = res["small"].copy()
+    ring = res["ring"]
+    if ring is not None:
+        (cx, cy), (ma, mi), ang = ring["center"], ring["axes"], ring["angle"]
+        for i, vis in enumerate(res["visible"]):
+            a0, a1 = i * 360 / N_BINS - ang, (i + 1) * 360 / N_BINS - ang
+            if not res["valid"][i]:
+                col = (128, 128, 128)        # 登録時から見えない区間（判定に使わない）
+            else:
+                col = (0, 255, 0) if vis else (0, 0, 255)
+            cv2.ellipse(img, (int(cx), int(cy)), (int(ma / 2), int(mi / 2)),
+                        ang, a0, a1, col, 4)
+    txt = f"occluded {res['occluded'] * 100:.0f}%  gap {res['gap']:.0f}deg"
+    if res["over"]:
+        if blink:
+            overlay = img.copy()
+            cv2.rectangle(overlay, (0, 0), (img.shape[1], img.shape[0]), (0, 0, 255), -1)
+            img = cv2.addWeighted(overlay, 0.25, img, 0.75, 0)
+            cv2.rectangle(img, (0, 0), (img.shape[1] - 1, img.shape[0] - 1), (0, 0, 255), 12)
+        cv2.rectangle(img, (0, 0), (img.shape[1], 70), (0, 0, 200), -1)
+        cv2.putText(img, "WARNING: TRASH OVER LINE!", (15, 45),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+    elif res["caution"]:
+        cv2.rectangle(img, (0, 0), (img.shape[1], 70), (0, 200, 255), -1)
+        cv2.putText(img, "CAUTION: NEAR THE LINE", (15, 45),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2)
+    else:
+        cv2.rectangle(img, (0, 0), (img.shape[1], 70), (0, 140, 0), -1)
+        cv2.putText(img, "OK", (15, 45), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 3)
+    cv2.putText(img, txt + ("  " + res["msg"] if res["msg"] else ""), (15, img.shape[0] - 15),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+    return img
+
+
+class Beeper:
+    """別スレッドで警告音を鳴らす（メインの画像処理を止めない）"""
+    def __init__(self):
+        self.busy = False
+
+    def _play(self):
+        try:
+            if sys.platform.startswith("win"):
+                import winsound
+                for _ in range(3):
+                    winsound.Beep(2000, 200)
+                    time.sleep(0.1)
+            else:  # Raspberry Pi / Jetson: wav を作って aplay で再生
+                path = "/tmp/beep.wav"
+                if not os.path.exists(path):
+                    import wave
+                    sr = 22050
+                    t = np.arange(int(sr * 0.2)) / sr
+                    tone = (np.sin(2 * np.pi * 2000 * t) * 20000).astype(np.int16)
+                    gap = np.zeros(int(sr * 0.1), np.int16)
+                    data = np.concatenate([tone, gap] * 3)
+                    with wave.open(path, "w") as f:
+                        f.setnchannels(1); f.setsampwidth(2); f.setframerate(sr)
+                        f.writeframes(data.tobytes())
+                os.system(f"aplay -q {path}")
+        finally:
+            self.busy = False
+
+    def beep(self):
+        if not self.busy:
+            self.busy = True
+            threading.Thread(target=self._play, daemon=True).start()
+
+
+# ===================== キャリブレーション =====================
+def calibrate(bgr):
+    data = make_ref(bgr)
+    if data is None:
+        raise RuntimeError("緑の線が見つかりません")
+    save_ref(data)
+    print(f"リング位置を {CALIB_FILE} に保存しました")
+    return data
+
+
+def make_ref(bgr):
+    """今の画像からリングの位置と、各区間の見え方を記録する"""
+    small, _ = resize(bgr)
+    mask = green_mask(small)
+    ring = find_ring(mask)
+    if ring is None:
+        return None
+    return {"ring": ring, "bins": ring_bins(visible_mask(small, mask), ring).tolist()}
+
+
+def save_ref(data):
+    with open(CALIB_FILE, "w") as f:
+        json.dump(data, f, indent=1)
+
+
+def ring_moved(a, b, tol=5):
+    """2つの登録リングの位置・大きさが tol ピクセル以上違うか"""
+    if a is None or b is None:
+        return True
+    ra, rb = a["ring"], b["ring"]
+    d = np.abs(np.array(ra["center"] + ra["axes"]) - np.array(rb["center"] + rb["axes"]))
+    return bool(d.max() > tol)
+
+
+def load_ref(use):
+    if use and os.path.exists(CALIB_FILE):
+        with open(CALIB_FILE) as f:
+            return json.load(f)
+    return None
+
+
+# ===================== モード =====================
+def run_images(paths, ref, show):
+    os.makedirs("out", exist_ok=True)
+    beeper = Beeper()
+    for p in paths:
+        img = imread(p)
+        if img is None:
+            print(f"{p}: 読み込めません"); continue
+        res = judge(img, ref)
+        state = ("警告（音あり）" if res["over"] else
+                 "注意（線にかかり始め）" if res["caution"] else "OK")
+        print(f"{p}: {state}  遮蔽率 {res['occluded'] * 100:.0f}%  "
+              f"連続で隠れた区間 {res['gap']:.0f}° {res['msg']}")
+        out = draw(res)
+        imwrite(os.path.join("out", "result_" + os.path.basename(p)), out)
+        if show:
+            if res["over"]:
+                beeper.beep()
+            cv2.imshow("result", out)
+            cv2.waitKey(0)
+    cv2.destroyAllWindows()
+
+
+def run_camera(cam_id, ref, calib_mode):
+    # Windows は標準の方式だと開くのに時間がかかる・止まることがあるので DirectShow を使う
+    if sys.platform.startswith("win"):
+        cap = cv2.VideoCapture(cam_id, cv2.CAP_DSHOW)
+    else:
+        cap = cv2.VideoCapture(cam_id)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    if not cap.isOpened():
+        print("カメラが開けません"); return
+    beeper = Beeper()
+    count = 0
+    frame_no = 0
+    print("q: 終了   c: 今の画面（空のゴミ箱）でリングを登録")
+    print("リングがよく見えているときは、自動で位置を登録し直します")
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        frame_no += 1
+
+        # 自動登録: ときどき（または未登録なら毎回）その画面からリングを探し直し、
+        # リングがほぼ全部見えていれば、その位置を新しい基準にする。
+        # → c キーを押さなくても、ゴミ箱やカメラが少し動いても位置が合い直す
+        if ref is None or frame_no % AUTO_CALIB_EVERY == 0:
+            fresh = judge(frame, None)
+            if (fresh["ring"] is not None and fresh["occluded"] <= 0.05
+                    and fresh["gap"] <= 10):
+                new_ref = make_ref(frame)
+                if new_ref is not None and ring_moved(ref, new_ref):
+                    save_ref(new_ref)
+                    print("リングの位置を自動で登録しました")
+                if new_ref is not None:
+                    ref = new_ref
+
+        res = judge(frame, ref)
+        if ref is None:
+            res["msg"] = "ring not registered yet"
+        count = count + 1 if res["over"] else 0
+        res["over"] = count >= CONSEC_FRAMES        # 連続で越えたときだけ警告
+        if res["over"]:
+            beeper.beep()
+        blink = int(time.time() * 3) % 2 == 0
+        cv2.imshow("trash monitor", draw(res, blink))
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord("q"):
+            break
+        if key == ord("c") and calib_mode:
+            ref = calibrate(frame)
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--image", nargs="+", help="判定する画像")
+    ap.add_argument("--camera", type=int, help="カメラ番号（通常 0）")
+    ap.add_argument("--calib", help="空のゴミ箱の画像でリングを登録")
+    ap.add_argument("--calib-camera", action="store_true", help="カメラ画面で c キー登録を有効化")
+    ap.add_argument("--use-calib", action="store_true", help=f"{CALIB_FILE} の登録リングを使う")
+    ap.add_argument("--no-show", action="store_true", help="画像モードでウィンドウを出さない")
+    a = ap.parse_args()
+
+    if a.calib:
+        calibrate(imread(a.calib))
+    ref = load_ref(a.use_calib or a.camera is not None)
+    if a.image:
+        run_images(a.image, ref if a.use_calib else None, not a.no_show)
+    elif a.camera is not None:
+        run_camera(a.camera, ref, a.calib_camera)
+    elif not a.calib:
+        ap.print_help()
+
+
+if __name__ == "__main__":
+    main()
