@@ -12,11 +12,14 @@
 
   # Webカメラでリアルタイム判定（Raspberry Pi / PC 共通）
   python trash_line_detector.py --camera 0
-    - 起動後、リングがよく見えたときに一度だけ自動で位置を登録し、以後は固定
-      （ring_calib.json があれば、その位置を最初から使う）
-    - c キー: 今の画面（空のゴミ箱）でリングを登録し直す / q キー: 終了
+    - 起動するとまず登録画面が出るので、空のゴミ箱の緑の線の上を4点以上クリックして
+      Enter で決定する。位置は ring_calib.json に保存され、以後は固定
+    - 判定中: c キーでクリック登録をやり直す / q キーで終了
 
-  # 画像からリング位置を登録する場合
+  # 前回クリックした位置をそのまま使う（起動時のクリックを省略）
+  python trash_line_detector.py --camera 0 --use-calib
+
+  # 画像を使ってリング位置をクリック登録する場合
   python trash_line_detector.py --calib IMG_4808.jpg
 
   # 警告音のテスト（Raspberry Pi で音が出るか確認）
@@ -330,22 +333,137 @@ class Beeper:
 
 # ===================== キャリブレーション =====================
 def calibrate(bgr):
-    data = make_ref(bgr)
+    """画像1枚で、クリックしてリングを登録する"""
+    data = manual_calibrate(lambda: bgr)
     if data is None:
-        raise RuntimeError("緑の線が見つかりません")
+        raise RuntimeError("登録をやめました")
     save_ref(data)
     print(f"リング位置を {CALIB_FILE} に保存しました")
     return data
 
 
-def make_ref(bgr):
-    """今の画像からリングの位置と、各区間の見え方を記録する"""
+def make_ref(bgr, ring=None):
+    """今の画像からリングの位置と、各区間の見え方を記録する
+    ring を渡したときはその位置を使う（手動で決めた場合）"""
     small, _ = resize(bgr)
     mask = green_mask(small)
-    ring = find_ring(mask)
+    if ring is None:
+        ring = find_ring(mask)
     if ring is None:
         return None
     return {"ring": ring, "bins": ring_bins(visible_mask(small, mask), ring).tolist()}
+
+
+def ellipse_from_points(pts):
+    """クリックした点を通る楕円を求める
+    5点以上: 普通の楕円（傾きあり）を当てはめる
+    4点    : 傾きなしの楕円 x² + B·y² + C·x + D·y + E = 0 を解く"""
+    pts = np.asarray(pts, np.float64)
+    if len(pts) >= 5:
+        (ex, ey), (ma, mi), ang = cv2.fitEllipse(pts.astype(np.float32))
+        return {"center": [ex, ey], "axes": [ma, mi], "angle": ang}
+    if len(pts) != 4:
+        return None
+    x, y = pts[:, 0], pts[:, 1]
+    A = np.column_stack([y * y, x, y, np.ones(4)])
+    try:
+        B, C, D, E = np.linalg.solve(A, -x * x)
+    except np.linalg.LinAlgError:
+        return None
+    if B <= 0:                                     # 楕円にならない点の並び
+        return None
+    cx, cy = -C / 2, -D / (2 * B)
+    k = cx * cx + B * cy * cy - E                  # (x-cx)² + B(y-cy)² = k
+    if k <= 0:
+        return None
+    rx, ry = math.sqrt(k), math.sqrt(k / B)
+    return {"center": [cx, cy], "axes": [2 * rx, 2 * ry], "angle": 0.0}
+
+
+def snap_to_green(small, ring):
+    """クリックで決めた楕円を、近くの緑テープにぴったり合わせ直す。
+    合わせ直した結果がクリック位置から大きくずれたら、クリックの楕円をそのまま使う"""
+    mask = green_mask(small)
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 100:
+        return ring, False
+    pts = np.column_stack([xs, ys])
+    e = (tuple(ring["center"]), tuple(ring["axes"]), ring["angle"])
+    for band in (0.12, 0.08):
+        near = pts[np.abs(ellipse_dists(pts, e) - 1) < band]
+        if len(near) < 50:
+            return ring, False
+        e = cv2.fitEllipse(near.astype(np.float32))
+    (ex, ey), (ma, mi), ang = e
+    r0 = sum(ring["axes"]) / 4
+    moved = math.hypot(ex - ring["center"][0], ey - ring["center"][1])
+    size = (ma + mi) / 4 / r0
+    if moved > 0.1 * r0 or not 0.85 < size < 1.15:
+        return ring, False
+    return {"center": [ex, ey], "axes": [ma, mi], "angle": ang}, True
+
+
+def manual_calibrate(get_frame, win="calibration"):
+    """画面上で緑の線を4点以上クリックしてリングの位置を決める。
+    get_frame: 呼ぶたびに画像を返す関数（カメラなら最新フレーム）
+    戻り値: 登録データ（中止したら None）"""
+    pts = []
+
+    def on_mouse(event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            pts.append((x, y))
+        elif event == cv2.EVENT_RBUTTONDOWN and pts:
+            pts.pop()
+
+    cv2.namedWindow(win)
+    cv2.setMouseCallback(win, on_mouse)
+    print("緑の線の上を、ぐるっと一周するように4点以上クリックしてください")
+    print("  左クリック: 点を追加 / 右クリック or z: 1つ戻す / r: 全部消す")
+    print("  Enter or Space: 決定 / Esc: やめる")
+    while True:
+        frame = get_frame()
+        if frame is None:
+            return None
+        small, _ = resize(frame)
+        img = small.copy()
+        ring = ellipse_from_points(pts) if len(pts) >= 4 else None
+        snapped = False
+        if ring is not None:
+            ring, snapped = snap_to_green(small, ring)
+            (cx, cy), (ma, mi), ang = ring["center"], ring["axes"], ring["angle"]
+            cv2.ellipse(img, (int(cx), int(cy)), (int(ma / 2), int(mi / 2)), ang, 0, 360,
+                        (0, 255, 255), 2)
+        for p in pts:
+            cv2.circle(img, p, 5, (0, 0, 255), -1)
+            cv2.circle(img, p, 6, (255, 255, 255), 1)
+        cv2.rectangle(img, (0, 0), (img.shape[1], 62), (50, 50, 50), -1)
+        cv2.putText(img, f"Click 4+ points on the green line  ({len(pts)} points)",
+                    (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+        sub = ("Enter: OK   z/right-click: undo   r: reset   Esc: cancel"
+               if ring is not None else "z/right-click: undo   r: reset   Esc: cancel")
+        if ring is not None:
+            sub += "   (snapped)" if snapped else ""
+        elif len(pts) >= 4:
+            sub = "These points do not make a ring. Move them apart."
+        cv2.putText(img, sub, (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 255, 255), 1)
+        cv2.imshow(win, img)
+
+        key = cv2.waitKey(30) & 0xFF
+        if key in (13, 10, 32) and ring is not None:     # Enter / Space
+            data = make_ref(frame, ring)
+            cv2.destroyWindow(win)
+            bad = sum(b < BIN_VISIBLE for b in data["bins"])
+            if bad > N_BINS // 4:
+                print(f"注意: リングの {bad * 360 // N_BINS}° 分は緑が見えていません。"
+                      "ゴミ箱を空にして、線の上をクリックしたか確認してください")
+            return data
+        if key in (ord("z"), 8) and pts:                 # z / Backspace
+            pts.pop()
+        if key == ord("r"):
+            pts.clear()
+        if key == 27:                                    # Esc
+            cv2.destroyWindow(win)
+            return None
 
 
 def save_ref(data):
@@ -383,7 +501,7 @@ def run_images(paths, ref, show):
     cv2.destroyAllWindows()
 
 
-def run_camera(cam_id, ref, calib_mode):
+def run_camera(cam_id, ref):
     # Windows は標準の方式だと開くのに時間がかかる・止まることがあるので DirectShow を使う
     if sys.platform.startswith("win"):
         cap = cv2.VideoCapture(cam_id, cv2.CAP_DSHOW)
@@ -393,32 +511,36 @@ def run_camera(cam_id, ref, calib_mode):
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
     if not cap.isOpened():
         print("カメラが開けません"); return
+
+    def read_frame():
+        ok, f = cap.read()
+        return f if ok else None
+
+    def register():
+        data = manual_calibrate(read_frame)
+        if data is not None:
+            save_ref(data)
+            print(f"リング位置を {CALIB_FILE} に保存しました（以後は固定）")
+        return data
+
+    # 起動時: 保存済みの位置を使う指定がなければ、まず手動で登録する
+    if ref is None:
+        print("空のゴミ箱を映して、緑の線の位置を登録します")
+        ref = register()
+        if ref is None:
+            print("登録をやめたので終了します")
+            cap.release(); cv2.destroyAllWindows(); return
+    else:
+        print(f"{CALIB_FILE} のリング位置を使います（固定）")
+
     beeper = Beeper()
     count = 0
-    print("q: 終了   c: 今の画面（空のゴミ箱）でリングを登録し直す")
-    if ref is not None:
-        print(f"{CALIB_FILE} のリング位置を使います（固定）")
-    else:
-        print("リングがよく見えたときに、一度だけ自動で位置を登録します")
+    print("q: 終了   c: クリックでリングを登録し直す")
     while True:
-        ok, frame = cap.read()
-        if not ok:
+        frame = read_frame()
+        if frame is None:
             break
-
-        # 自動登録は「まだ登録されていないとき」の一度だけ。
-        # 登録した後はリングを固定し、c キーを押したときだけ登録し直す。
-        if ref is None:
-            fresh = judge(frame, None)
-            if (fresh["ring"] is not None and fresh["occluded"] <= 0.05
-                    and fresh["gap"] <= 10):
-                ref = make_ref(frame)
-                if ref is not None:
-                    save_ref(ref)
-                    print("リングの位置を自動で登録しました（以後は固定）")
-
         res = judge(frame, ref)
-        if ref is None:
-            res["msg"] = "ring not registered yet"
         count = count + 1 if res["over"] else 0
         res["over"] = count >= CONSEC_FRAMES        # 連続で越えたときだけ警告
         if res["over"]:
@@ -429,10 +551,8 @@ def run_camera(cam_id, ref, calib_mode):
         if key == ord("q"):
             break
         if key == ord("c"):
-            try:
-                ref = calibrate(frame)
-            except RuntimeError as e:
-                print(e)
+            count = 0
+            ref = register() or ref                  # やめたときは前の位置のまま
     cap.release()
     cv2.destroyAllWindows()
 
@@ -441,10 +561,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", nargs="+", help="判定する画像")
     ap.add_argument("--camera", type=int, help="カメラ番号（通常 0）")
-    ap.add_argument("--calib", help="空のゴミ箱の画像でリングを登録")
-    ap.add_argument("--calib-camera", action="store_true",
-                    help="（互換用・付けなくてよい）c キーはいつでも使えます")
-    ap.add_argument("--use-calib", action="store_true", help=f"{CALIB_FILE} の登録リングを使う")
+    ap.add_argument("--calib", help="空のゴミ箱の画像で、クリックしてリングを登録")
+    ap.add_argument("--use-calib", action="store_true",
+                    help=f"{CALIB_FILE} の登録リングを使う（カメラ時は起動時のクリックを省略）")
     ap.add_argument("--no-show", action="store_true", help="画像モードでウィンドウを出さない")
     ap.add_argument("--test-sound", action="store_true", help="警告音を1回鳴らしてテストする")
     a = ap.parse_args()
@@ -457,11 +576,11 @@ def main():
         return
     if a.calib:
         calibrate(imread(a.calib))
-    ref = load_ref(a.use_calib or a.camera is not None)
+    ref = load_ref(a.use_calib)
     if a.image:
-        run_images(a.image, ref if a.use_calib else None, not a.no_show)
+        run_images(a.image, ref, not a.no_show)
     elif a.camera is not None:
-        run_camera(a.camera, ref, a.calib_camera)
+        run_camera(a.camera, ref)
     elif not a.calib:
         ap.print_help()
 
