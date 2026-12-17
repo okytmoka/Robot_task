@@ -50,6 +50,7 @@ MAX_GAP_DEG = 30                 # 連続してこの角度以上隠れていて
 CONSEC_FRAMES = 5                # カメラ時: 連続この回数越えたら警告（誤報防止）
 CALIB_FILE = "ring_calib.json"
 BEEP_FREQ = 2000                 # 警告音の高さ（Hz）
+BEEP_ONCE = True                 # True: 越えた瞬間に1回だけ鳴らす / False: 越えている間ずっと鳴らす
 SOUND_DEVICE = None              # Raspberry Pi の音の出力先。例: "plughw:0,0"（aplay -l で番号を確認）
 
 
@@ -534,7 +535,9 @@ def run_camera(cam_id, ref):
         print(f"{CALIB_FILE} のリング位置を使います（固定）")
 
     beeper = Beeper()
-    count = 0
+    count = 0          # 連続で「越えた」フレーム数
+    clear = 0          # 連続で「越えていない」フレーム数
+    alerted = False    # 今回の「越えた」で、もう音を鳴らしたか
     print("q: 終了   c: クリックでリングを登録し直す")
     while True:
         frame = read_frame()
@@ -542,16 +545,21 @@ def run_camera(cam_id, ref):
             break
         res = judge(frame, ref)
         count = count + 1 if res["over"] else 0
+        clear = 0 if res["over"] else clear + 1
         res["over"] = count >= CONSEC_FRAMES        # 連続で越えたときだけ警告
         if res["over"]:
-            beeper.beep()
+            if not (BEEP_ONCE and alerted):
+                beeper.beep()
+                alerted = True
+        elif clear >= CONSEC_FRAMES:
+            alerted = False                          # ゴミが線の下に戻ったら、次に越えたときまた鳴らす
         blink = int(time.time() * 3) % 2 == 0
         cv2.imshow("trash monitor", draw(res, blink))
         key = cv2.waitKey(1) & 0xFF
         if key == ord("q"):
             break
         if key == ord("c"):
-            count = 0
+            count, clear, alerted = 0, 0, False
             ref = register() or ref                  # やめたときは前の位置のまま
     cap.release()
     cv2.destroyAllWindows()
