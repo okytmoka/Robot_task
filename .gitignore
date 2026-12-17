@@ -221,3 +221,16 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ===== ゴミ箱監視プロジェクト用 =====
+# 判定結果の画像（実行するたびに作り直される）
+out/
+# リング位置の登録ファイル（カメラの置き方ごとに違うので、各PCで自動登録する）
+ring_calib.json
+# 撮影した写真（1枚3〜5MBと大きいので入れない）
+*.jpg
+*.jpeg
+*.png
+*.heic
+# エディタの設定
+.vscode/
