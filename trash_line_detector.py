@@ -14,6 +14,7 @@
   python trash_line_detector.py --camera 0
     - 起動するとまず登録画面が出るので、空のゴミ箱の緑の線の上を4点以上クリックして
       Enter で決定する。位置は ring_calib.json に保存され、以後は固定
+      カメラを斜めにした場合は、登録画面で f キーを押して奥側（top など）を選ぶ
     - 判定中: c キーでクリック登録をやり直す / q キーで終了
 
   # 前回クリックした位置をそのまま使う（起動時のクリックを省略）
@@ -44,13 +45,14 @@ LOOSE_LOW = (30, 30, 30)         # 見え方チェック用のゆるい下限（
 N_BINS = 36                      # リングを何分割して見え方を調べるか（10°ずつ）
 BAND = 0.12                      # リングの前後何割を調べるか
 BIN_VISIBLE = 0.08               # 区間内の緑画素率がこれ以上なら「見えている」
-WARN_OCCLUDED = 0.80             # 遮蔽率がこれ以上で「警告」（赤い画面＋警告音）
+WARN_OCCLUDED = 0.50             # 遮蔽率がこれ以上で「警告」（赤い画面＋警告音）
 OCCLUDED_THRESHOLD = 0.25        # 遮蔽率がこれ以上で「注意」（黄色い表示のみ・音なし）
 MAX_GAP_DEG = 30                 # 連続してこの角度以上隠れていても「注意」
 CONSEC_FRAMES = 5                # カメラ時: 連続この回数越えたら警告（誤報防止）
 CALIB_FILE = "ring_calib.json"
 BEEP_FREQ = 2000                 # 警告音の高さ（Hz）
 BEEP_ONCE = True                 # True: 越えた瞬間に1回だけ鳴らす / False: 越えている間ずっと鳴らす
+JUDGE_SIDE = "all"               # 判定に使う側の初期値: all / top / right / bottom / left
 SOUND_DEVICE = None              # Raspberry Pi の音の出力先。例: "plughw:0,0"（aplay -l で番号を確認）
 
 
@@ -193,6 +195,7 @@ def judge(bgr, ref=None):
         base = np.array(ref["bins"])
         visible = ratio >= np.maximum(base * 0.4, 0.05)
         valid = base >= BIN_VISIBLE          # もともと見えていた区間だけ評価
+        valid &= side_mask(ref.get("side", "all"))  # 斜めカメラ: 奥側だけで判定
     else:                                    # 毎回その画像からリングを探す
         ring = find_ring(mask)
         if ring is None:
@@ -212,6 +215,17 @@ def judge(bgr, ref=None):
     return {"over": over, "caution": caution, "occluded": float(occluded), "gap": gap,
             "ring": ring, "small": small, "mask": mask, "visible": visible,
             "valid": valid, "msg": ""}
+
+
+SIDES = ["all", "top", "right", "bottom", "left"]
+
+
+def side_mask(side):
+    """リングのうち判定に使う区間（画面のどちら側の半分か）
+    カメラを斜めにしたときは、奥側（ゴミが線を越えると隠れる側）だけを使う"""
+    c = np.radians((np.arange(N_BINS) + 0.5) * 360 / N_BINS)   # 各区間の真ん中の角度
+    return {"all": np.ones(N_BINS, bool), "top": np.sin(c) < 0, "bottom": np.sin(c) > 0,
+            "right": np.cos(c) > 0, "left": np.cos(c) < 0}[side]
 
 
 def longest_gap(visible):
@@ -409,6 +423,7 @@ def manual_calibrate(get_frame, win="calibration"):
     get_frame: 呼ぶたびに画像を返す関数（カメラなら最新フレーム）
     戻り値: 登録データ（中止したら None）"""
     pts = []
+    side = [JUDGE_SIDE]                              # 判定に使う側（f キーで切り替え）
 
     def on_mouse(event, x, y, flags, param):
         if event == cv2.EVENT_LBUTTONDOWN:
@@ -418,8 +433,9 @@ def manual_calibrate(get_frame, win="calibration"):
 
     cv2.namedWindow(win)
     cv2.setMouseCallback(win, on_mouse)
-    print("緑の線の上を、ぐるっと一周するように4点以上クリックしてください")
+    print("緑の線の上を、見えている範囲でなるべく広く散らして4点以上クリックしてください")
     print("  左クリック: 点を追加 / 右クリック or z: 1つ戻す / r: 全部消す")
+    print("  f: 判定に使う側を切り替え（斜めカメラなら奥側を選ぶ）")
     print("  Enter or Space: 決定 / Esc: やめる")
     while True:
         frame = get_frame()
@@ -433,11 +449,16 @@ def manual_calibrate(get_frame, win="calibration"):
             ring, snapped = snap_to_green(small, ring)
             (cx, cy), (ma, mi), ang = ring["center"], ring["axes"], ring["angle"]
             cv2.ellipse(img, (int(cx), int(cy)), (int(ma / 2), int(mi / 2)), ang, 0, 360,
-                        (0, 255, 255), 2)
+                        (0, 255, 255), 1)
+            for i, use in enumerate(side_mask(side[0])):    # 判定に使う区間を太く
+                if use:
+                    a0 = i * 360 / N_BINS - ang
+                    cv2.ellipse(img, (int(cx), int(cy)), (int(ma / 2), int(mi / 2)), ang,
+                                a0, a0 + 360 / N_BINS, (0, 255, 255), 4)
         for p in pts:
             cv2.circle(img, p, 5, (0, 0, 255), -1)
             cv2.circle(img, p, 6, (255, 255, 255), 1)
-        cv2.rectangle(img, (0, 0), (img.shape[1], 62), (50, 50, 50), -1)
+        cv2.rectangle(img, (0, 0), (img.shape[1], 84), (50, 50, 50), -1)
         cv2.putText(img, f"Click 4+ points on the green line  ({len(pts)} points)",
                     (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
         sub = ("Enter: OK   z/right-click: undo   r: reset   Esc: cancel"
@@ -447,21 +468,28 @@ def manual_calibrate(get_frame, win="calibration"):
         elif len(pts) >= 4:
             sub = "These points do not make a ring. Move them apart."
         cv2.putText(img, sub, (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 255, 255), 1)
+        cv2.putText(img, f"f: judge side = {side[0]}  (tilted camera: choose the far side)",
+                    (10, 74), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 255, 255), 1)
         cv2.imshow(win, img)
 
         key = cv2.waitKey(30) & 0xFF
         if key in (13, 10, 32) and ring is not None:     # Enter / Space
             data = make_ref(frame, ring)
+            data["side"] = side[0]
             cv2.destroyWindow(win)
-            bad = sum(b < BIN_VISIBLE for b in data["bins"])
-            if bad > N_BINS // 4:
-                print(f"注意: リングの {bad * 360 // N_BINS}° 分は緑が見えていません。"
+            use = side_mask(side[0])
+            bad = int(sum(b < BIN_VISIBLE for b, u in zip(data["bins"], use) if u))
+            if bad > use.sum() // 4:
+                print(f"注意: 判定に使う部分のうち {bad * 360 // N_BINS}° 分は緑が見えていません。"
                       "ゴミ箱を空にして、線の上をクリックしたか確認してください")
+            print(f"判定に使う側: {side[0]}")
             return data
         if key in (ord("z"), 8) and pts:                 # z / Backspace
             pts.pop()
         if key == ord("r"):
             pts.clear()
+        if key == ord("f"):
+            side[0] = SIDES[(SIDES.index(side[0]) + 1) % len(SIDES)]
         if key == 27:                                    # Esc
             cv2.destroyWindow(win)
             return None
